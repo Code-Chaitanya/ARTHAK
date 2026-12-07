@@ -1,0 +1,169 @@
+name: Build & release Arthak
+
+on:
+  push:
+    # Every main push is published as a prerelease for testers. Only v* tags are stable.
+    branches: [main]
+    tags: ["v*"]          # push a tag like v1.4.0 to publish a stable update
+  workflow_dispatch: {}   # or run by hand for a test build
+
+concurrency:
+  group: arthak-release   # serialize releases so an older run cannot become "latest"
+  cancel-in-progress: false
+
+permissions:
+  contents: write         # needed to publish GitHub Releases
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEY: ${{ secrets.KEYSTORE_B64 != '' }}
+    steps:
+      # Actions are pinned to immutable commit SHAs (supply-chain hardening):
+      # bump both the SHA and the comment together when updating.
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with: { distribution: temurin, java-version: 17 }
+
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: platform-tools
+
+      - uses: gradle/actions/setup-gradle@cc4fc85e6b35bafd578d5ffbc76a5518407e1af0 # v4.2.1
+        with: { gradle-version: "8.9" }
+
+      - name: Run unit tests
+        run: gradle test --no-daemon
+
+      - name: Work out the version
+        id: ver
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF" == refs/tags/v* ]]; then
+            # Strict semver allowlist prevents shell or arithmetic injection from tag names.
+            if [[ ! "$REF_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "Invalid release tag format: expected vMAJOR.MINOR.PATCH" >&2
+              exit 1
+            fi
+            MA="${BASH_REMATCH[1]}"
+            MI="${BASH_REMATCH[2]}"
+            PA="${BASH_REMATCH[3]}"
+            if (( 10#$MA < 1 || (10#$MA == 1 && 10#$MI < 4) )); then
+              echo "Stable tags must be v1.4.0 or higher. v1.3.0 is already published." >&2
+              exit 1
+            fi
+            V="${MA}.${MI}.${PA}"
+            # Stable version codes stay in their own band; dev builds use a high
+            # reserved band below Android's limit. v1.3.x tags are rejected above.
+            VC=$(( 10#$MA * 10000000 + 10#$MI * 10000 + 10#$PA ))
+          else
+            # Dev builds stay above every foreseeable stable tag so testers on a
+            # stable install can still receive them. Version 9.9 makes the intent clear.
+            V="9.9.${RUN_NUM}"
+            VC=$(( 2000000000 + 10#$RUN_NUM ))
+          fi
+          echo "name=$V" >> "$GITHUB_OUTPUT"
+          echo "code=$VC" >> "$GITHUB_OUTPUT"
+
+      - name: Require signing key
+        if: env.HAS_KEY != 'true'
+        run: |
+          echo "::error::Signing secrets are missing. Refusing to build a publishable artifact."
+          exit 1
+
+      - name: Decode signing key
+        if: env.HAS_KEY == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Build signed release APK
+        if: env.HAS_KEY == 'true'
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+        run: gradle assembleRelease --no-daemon "-PversionName=$VERSION_NAME" "-PversionCode=$VERSION_CODE"
+
+      - name: Remove decoded signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Name the APK
+        env:
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+          STABLE: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          mkdir -p dist
+          cp "$APK" "dist/Arthak-${VERSION_NAME}.apk"
+          # Stable releases also get a fixed name for the public share link.
+          if [ "$STABLE" = "true" ]; then cp "$APK" "dist/Arthak-latest.apk"; fi
+
+      - name: Verify signed APK
+        env:
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER=$(find "$SDK/build-tools" -type f -name apksigner | sort -V | tail -n1)
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --verbose --print-certs "dist/Arthak-${VERSION_NAME}.apk"
+
+      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with: { name: Arthak-apk, path: dist/*.apk, if-no-files-found: error }
+
+      - name: Publish GitHub Release
+        # Dev pushes are prereleases; only v* tags are marked latest for public users.
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && env.HAS_KEY == 'true'
+        uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('dev-{0}', steps.ver.outputs.name) }}
+          name: Arthak ${{ steps.ver.outputs.name }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          make_latest: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          files: dist/*.apk
+          generate_release_notes: true
+
+      # Public, login-free download: github.io serves the same APK with no GitHub sign-in.
+      # Only a pushed stable tag may change it; manual runs must never roll it back.
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && env.HAS_KEY == 'true'
+        with: { path: .pages }
+
+      - name: Refresh public download
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && env.HAS_KEY == 'true'
+        run: |
+          set -euo pipefail
+          cd .pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin +refs/heads/gh-pages:refs/remotes/origin/gh-pages || true
+          if git show-ref --verify --quiet refs/remotes/origin/gh-pages; then
+            git checkout -B gh-pages origin/gh-pages
+          else
+            git checkout --orphan gh-pages
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp "$GITHUB_WORKSPACE/dist/Arthak-latest.apk" Arthak-latest.apk
+          git add Arthak-latest.apk
+          if git diff --cached --quiet; then
+            echo "Public download already up to date."
+          else
+            git commit -m "Update public APK"
+            git push origin HEAD:gh-pages
+          fi
